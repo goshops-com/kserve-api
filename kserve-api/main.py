@@ -56,6 +56,7 @@ MAX_IDLE_TIMEOUT = 3600  # Knative hardcoded max for scale-to-zero-pod-retention
 ALWAYS_ON_MODE_ANNOTATION = "calvincode.net/always-on-mode"          # "always" | "schedule"
 ALWAYS_ON_SCHEDULE_ANNOTATION = "calvincode.net/always-on-schedule"  # JSON of AlwaysOnSchedule
 MIN_SCALE_ANNOTATION = "autoscaling.knative.dev/min-scale"
+SIZE_ANNOTATION = "calvincode.net/size"  # sm | md | lg | xl; read by metrics-collector for billing
 INFRA_SERVICES = ["kserve-api", "scheduler-api"]
 
 
@@ -170,7 +171,9 @@ def create_knative_service_spec(name: str, image: str, envs: Dict[str, str], idl
         env_list.append({"name": "SERVICE_URL", "value": service_url})
 
     # Resolve machine size
-    resources = MACHINE_SIZES.get(size, MACHINE_SIZES["sm"])
+    if size not in MACHINE_SIZES:
+        size = "sm"
+    resources = MACHINE_SIZES[size]
 
     return {
         "apiVersion": f"{KNATIVE_GROUP}/{KNATIVE_VERSION}",
@@ -191,6 +194,7 @@ def create_knative_service_spec(name: str, image: str, envs: Dict[str, str], idl
                 "metadata": {
                     "annotations": {
                         MIN_SCALE_ANNOTATION: min_scale,
+                        SIZE_ANNOTATION: size,
                         "autoscaling.knative.dev/max-scale": "10",
                         "autoscaling.knative.dev/target": "250",
                         **({"autoscaling.knative.dev/scale-to-zero-pod-retention-period": f"{idle_timeout}s"} if idle_timeout is not None else {})

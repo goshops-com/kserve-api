@@ -35,6 +35,24 @@ POLLING_INTERVAL_SECONDS = 60
 # Services to exclude from billing (infrastructure services)
 EXCLUDED_SERVICES = {"kserve-api", "scheduler-api", "metrics-collector"}
 
+# Machine size, set by kserve-api on the revision template (it reaches the pod).
+SIZE_ANNOTATION = "calvincode.net/size"
+VALID_SIZES = {"sm", "md", "lg", "xl"}
+# Apps deployed before the annotation existed: size from the container memory limit
+# (the same limits as MACHINE_SIZES in kserve-api).
+SIZE_BY_MEMORY_LIMIT = {"512Mi": "sm", "1Gi": "md", "2Gi": "lg", "4Gi": "xl"}
+
+
+def pod_size(pod):
+    """Machine size of a pod: its annotation, else its memory limit, else sm."""
+    size = (pod.metadata.annotations or {}).get(SIZE_ANNOTATION)
+    if size in VALID_SIZES:
+        return size
+    containers = pod.spec.containers or []
+    user = next((c for c in containers if c.name == "user-container"), containers[0] if containers else None)
+    limits = (user.resources.limits or {}) if user and user.resources else {}
+    return SIZE_BY_MEMORY_LIMIT.get(limits.get("memory"), "sm")
+
 
 def get_s3_client():
     """Create S3 client for DigitalOcean Spaces"""
@@ -61,7 +79,8 @@ def load_kubernetes_config():
 def get_running_services():
     """
     Get all running Knative service pods with their metadata.
-    Returns dict: {service_name: {pods: count, env: {PROJECT_ID: ...}}}
+    Returns dict: {(service_name, size): {pods: count, env: {PROJECT_ID: ...}}}
+    A service shows up once per size: during a rollout old and new pods can differ.
     """
     v1 = client.CoreV1Api()
 
@@ -97,17 +116,18 @@ def get_running_services():
                 elif env.name == "SERVICE_URL" and env.value:
                     env_vars["SERVICE_URL"] = env.value
 
-        # Aggregate by service
-        if service_name not in services:
-            services[service_name] = {
+        # Aggregate by service and size
+        key = (service_name, pod_size(pod))
+        if key not in services:
+            services[key] = {
                 "pods": 0,
                 "env": env_vars,
                 "start_times": []
             }
 
-        services[service_name]["pods"] += 1
+        services[key]["pods"] += 1
         if pod.status.start_time:
-            services[service_name]["start_times"].append(
+            services[key]["start_times"].append(
                 pod.status.start_time.isoformat()
             )
 
@@ -137,14 +157,15 @@ def save_snapshot_to_s3(s3_client, snapshot):
         return False
 
 
-def send_to_billing_api(subdomain: str, workspace: str, instances: int, seconds: int):
+def send_to_billing_api(subdomain: str, workspace: str, instances: int, seconds: int, size: str):
     """Send usage data to billing API"""
     try:
         payload = {
             "subdomain": subdomain,
             "workspace": workspace,
             "instances": instances,
-            "seconds": seconds
+            "seconds": seconds,
+            "size": size
         }
 
         response = requests.post(
@@ -155,7 +176,7 @@ def send_to_billing_api(subdomain: str, workspace: str, instances: int, seconds:
         )
 
         if response.status_code == 200:
-            logger.info(f"Billing API success: {subdomain} - {instances} instances, {seconds}s")
+            logger.info(f"Billing API success: {subdomain} ({size}) - {instances} instances, {seconds}s")
             return True
         else:
             logger.warning(f"Billing API returned {response.status_code}: {response.text}")
@@ -191,19 +212,23 @@ def collect_and_report():
         s3_client = get_s3_client()
 
     # Process each service
-    for service_name, data in services.items():
+    for (service_name, size), data in services.items():
         pods = data["pods"]
         seconds = pods * POLLING_INTERVAL_SECONDS  # Each pod contributes 60 seconds
         project_id = data["env"].get("PROJECT_ID")
 
-        # Add to snapshot
-        snapshot["services"][service_name] = {
-            "pods": pods,
-            "seconds": seconds,
-            "project_id": project_id
-        }
+        # Add to snapshot (one entry per service, pods of every size summed)
+        entry = snapshot["services"].setdefault(service_name, {
+            "pods": 0,
+            "seconds": 0,
+            "project_id": project_id,
+            "sizes": {}
+        })
+        entry["pods"] += pods
+        entry["seconds"] += seconds
+        entry["sizes"][size] = entry["sizes"].get(size, 0) + pods
 
-        logger.info(f"  {service_name}: {pods} pods, {seconds}s, PROJECT_ID={project_id or 'N/A'}")
+        logger.info(f"  {service_name} ({size}): {pods} pods, {seconds}s, PROJECT_ID={project_id or 'N/A'}")
 
         # Send to billing API if PROJECT_ID exists
         if project_id:
@@ -211,7 +236,8 @@ def collect_and_report():
                 subdomain=service_name,
                 workspace=project_id,
                 instances=pods,
-                seconds=seconds
+                seconds=seconds,
+                size=size
             )
         else:
             logger.info(f"  Skipping billing for {service_name} - no PROJECT_ID")
