@@ -132,11 +132,18 @@ class DeploymentRequest(BaseModel):
     always_on_schedule: Optional[AlwaysOnSchedule] = None  # Keep one instance running only inside this window (ignored when always_on)
 
 
+# Requests follow real use, limits are what each size sells (and is billed for).
+# CPU is overcommitted: measured 2026-12-05, apps use ~3m on average and the
+# 95th percentile of 7-day peaks is 30m, so a low request lets them burst to the
+# limit while nodes fill by memory. Memory is not overcommitted (an app over its
+# node's memory gets killed): requests sit above the observed p90 (sm ~90Mi,
+# md ~250Mi max). Alerts CalvinAppMemoryOverRequest and CalvinAppCPUThrottled
+# say when to revisit these numbers.
 MACHINE_SIZES = {
-    "sm": {"cpu_request": "100m",  "cpu_limit": "0.5",  "memory_request": "128Mi", "memory_limit": "512Mi"},
-    "md": {"cpu_request": "200m",  "cpu_limit": "1",    "memory_request": "256Mi", "memory_limit": "1Gi"},
-    "lg": {"cpu_request": "250m",  "cpu_limit": "1",    "memory_request": "512Mi", "memory_limit": "2Gi"},
-    "xl": {"cpu_request": "500m",  "cpu_limit": "2",    "memory_request": "1Gi",   "memory_limit": "4Gi"},
+    "sm": {"cpu_request": "25m",   "cpu_limit": "0.5",  "memory_request": "160Mi",  "memory_limit": "512Mi"},
+    "md": {"cpu_request": "50m",   "cpu_limit": "1",    "memory_request": "320Mi",  "memory_limit": "1Gi"},
+    "lg": {"cpu_request": "100m",  "cpu_limit": "1",    "memory_request": "640Mi",  "memory_limit": "2Gi"},
+    "xl": {"cpu_request": "200m",  "cpu_limit": "2",    "memory_request": "1280Mi", "memory_limit": "4Gi"},
 }
 
 
